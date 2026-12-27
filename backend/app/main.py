@@ -8,6 +8,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from app.core.config import settings
+from app.core.database import DatabaseManager
 from app.core.limiter import limiter
 from app.api.router import api_router
 from app.api.endpoints.health import check_health_diagnostics
@@ -18,12 +19,10 @@ app = FastAPI(
     description="Enterprise-grade AI Assistant for SQL & MongoDB with Streaming and Interactive Visualization."
 )
 
-# Attach SlowAPI Rate Limiter
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(SlowAPIMiddleware)
 
-# CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
@@ -32,15 +31,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# API Routers - Support both /api (frontend) and /api/v1 (cloud convention)
 app.include_router(api_router, prefix="/api")
 app.include_router(api_router, prefix="/api/v1")
+
+
+@app.on_event("startup")
+def initialize_default_sqlite_database():
+    # On an empty Render Persistent Disk, seed the sample DB exactly once.
+    # Existing SQLite contents are never replaced.
+    DatabaseManager.ensure_default_sqlite_database()
+
 
 @app.get("/health", summary="Root Liveness & Health Probe")
 def root_health(request: Request):
     return check_health_diagnostics()
 
-# Frontend Static Files Serving (Single Unified Production URL)
+
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
 
 if FRONTEND_DIST.exists():
@@ -50,7 +56,6 @@ if FRONTEND_DIST.exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        # Don't hijack API or documentation routes
         if full_path.startswith("api") or full_path.startswith("docs") or full_path.startswith("openapi.json"):
             raise HTTPException(status_code=404, detail="Endpoint not found")
         file_path = FRONTEND_DIST / full_path
@@ -60,6 +65,7 @@ if FRONTEND_DIST.exists():
         if index_file.is_file():
             return FileResponse(index_file)
         return {"message": "SynapseSQL API Server Running"}
+
 
 if __name__ == "__main__":
     import uvicorn
