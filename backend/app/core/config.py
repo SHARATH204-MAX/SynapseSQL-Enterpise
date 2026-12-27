@@ -11,6 +11,10 @@ load_dotenv(ROOT_DIR / "MAJOR_PROJECT" / ".env")
 _BUNDLED_SQLITE_PATH = str(
     (Path(__file__).resolve().parent.parent.parent / "data" / "student.db").resolve()
 )
+_CONFIGURED_SQLITE_PATH = os.getenv("SQLITE_DB_PATH") or _BUNDLED_SQLITE_PATH
+_CONFIGURED_SQLITE_DIR = os.getenv("SQLITE_DATA_DIR") or str(
+    Path(_CONFIGURED_SQLITE_PATH).expanduser().resolve().parent
+)
 
 
 class Settings(BaseSettings):
@@ -34,11 +38,8 @@ class Settings(BaseSettings):
 
     # Set SQLITE_DB_PATH=/var/data/student.db and SQLITE_DATA_DIR=/var/data
     # in Render after attaching a Persistent Disk mounted at /var/data.
-    DEFAULT_SQLITE_PATH: str = os.getenv("SQLITE_DB_PATH", _BUNDLED_SQLITE_PATH)
-    SQLITE_DATA_DIR: str = os.getenv(
-        "SQLITE_DATA_DIR",
-        str(Path(os.getenv("SQLITE_DB_PATH", _BUNDLED_SQLITE_PATH)).expanduser().resolve().parent)
-    )
+    DEFAULT_SQLITE_PATH: str = _CONFIGURED_SQLITE_PATH
+    SQLITE_DATA_DIR: str = _CONFIGURED_SQLITE_DIR
     AUTH_DB_PATH: str = str(
         (Path(__file__).resolve().parent.parent.parent / "data" / "auth.db").resolve()
     )
