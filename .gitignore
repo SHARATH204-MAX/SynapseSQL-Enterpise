@@ -50,6 +50,8 @@ out/
 *.sqlite
 *.sqlite3
 !backend/data/hospital.db
+!backend/data/company.db
+!backend/data/school.db
 
 # --- IDE / Editor ---
 .vscode/
