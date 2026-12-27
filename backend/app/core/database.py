@@ -1,14 +1,86 @@
 import os
+import shutil
 import sqlite3
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import URL
 from langchain_community.utilities import SQLDatabase
 from app.core.config import settings
 
+
 class DatabaseManager:
     """Manages database connections, schemas, and direct execution."""
-    
+
+    @staticmethod
+    def resolve_sqlite_path(sqlite_path: Optional[str] = None, require_exists: bool = True) -> Path:
+        """Resolve a SQLite file inside the configured data directory.
+
+        Paths are interpreted on the server, never on the user's laptop. Restricting
+        them to SQLITE_DATA_DIR prevents a public API caller from opening arbitrary
+        files on the application container.
+        """
+        data_dir = Path(settings.SQLITE_DATA_DIR).expanduser().resolve()
+        requested = Path(sqlite_path).expanduser() if sqlite_path else Path(settings.DEFAULT_SQLITE_PATH).expanduser()
+
+        if not requested.is_absolute():
+            requested = data_dir / requested
+
+        resolved = requested.resolve()
+        if resolved != data_dir and data_dir not in resolved.parents:
+            raise ValueError(
+                f"SQLite database path must be inside the configured data directory: {data_dir}"
+            )
+
+        if require_exists and (not resolved.exists() or not resolved.is_file()):
+            raise FileNotFoundError(
+                f"SQLite database file not found: {resolved}. "
+                "On Render, place the database on the mounted persistent disk or leave the path blank to use the default database."
+            )
+
+        return resolved
+
+    @staticmethod
+    def ensure_default_sqlite_database() -> Path:
+        """Create the configured default DB from the bundled sample only when absent.
+
+        This is useful when a Render Persistent Disk is mounted over an empty
+        directory. Existing user data is never overwritten.
+        """
+        target = DatabaseManager.resolve_sqlite_path(require_exists=False)
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        if not target.exists():
+            bundled_sample = Path(__file__).resolve().parents[2] / "data" / "student.db"
+            if not bundled_sample.is_file():
+                raise FileNotFoundError(
+                    f"Bundled SQLite sample database is missing: {bundled_sample}"
+                )
+            if bundled_sample.resolve() != target:
+                shutil.copy2(bundled_sample, target)
+
+        if not target.is_file():
+            raise FileNotFoundError(f"SQLite database is not a file: {target}")
+
+        return target
+
+    @staticmethod
+    def _sqlite_engine(sqlite_path: Optional[str] = None, read_only: bool = False):
+        path = DatabaseManager.resolve_sqlite_path(sqlite_path)
+        if read_only:
+            # as_uri() safely handles spaces, #, and other special characters.
+            sqlite_uri = f"{path.as_uri()}?mode=ro"
+            creator = lambda: sqlite3.connect(
+                sqlite_uri, uri=True, check_same_thread=False, timeout=10
+            )
+            return create_engine("sqlite://", creator=creator, pool_pre_ping=True)
+
+        return create_engine(
+            URL.create("sqlite", database=str(path)),
+            connect_args={"check_same_thread": False, "timeout": 10},
+            pool_pre_ping=True,
+        )
+
     @staticmethod
     def get_sql_database(
         db_type: str = "sqlite",
@@ -20,10 +92,7 @@ class DatabaseManager:
         mysql_port: int = 3306
     ) -> SQLDatabase:
         if db_type == "sqlite":
-            path = sqlite_path or settings.DEFAULT_SQLITE_PATH
-            creator = lambda: sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
-            engine = create_engine("sqlite:///", creator=creator)
-            return SQLDatabase(engine)
+            return SQLDatabase(DatabaseManager._sqlite_engine(sqlite_path, read_only=True))
         elif db_type == "mysql":
             uri = f"mysql+mysqlconnector://{mysql_user}:{mysql_password}@{mysql_host}:{mysql_port}/{mysql_db}"
             engine = create_engine(uri)
@@ -48,82 +117,85 @@ class DatabaseManager:
                 raise ValueError("MongoDB URI and DB Name required")
             from pymongo import MongoClient
             client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
-            db = client[mongo_db_name]
-            collections_data = []
-            for col_name in db.list_collection_names():
-                count = db[col_name].count_documents({})
-                samples = list(db[col_name].find({}, {"_id": 0}).limit(5))
-                # deduce fields from sample
-                fields = []
-                if samples:
-                    for k, v in samples[0].items():
-                        fields.append({"name": k, "type": type(v).__name__})
-                collections_data.append({
-                    "name": col_name,
-                    "rowCount": count,
-                    "columns": fields,
-                    "sampleData": samples
-                })
-            return {"type": "mongodb", "database": mongo_db_name, "tables": collections_data}
+            try:
+                db = client[mongo_db_name]
+                collections_data = []
+                for col_name in db.list_collection_names():
+                    count = db[col_name].count_documents({})
+                    samples = list(db[col_name].find({}, {"_id": 0}).limit(5))
+                    fields = []
+                    if samples:
+                        for k, v in samples[0].items():
+                            fields.append({"name": k, "type": type(v).__name__})
+                    collections_data.append({
+                        "name": col_name,
+                        "rowCount": count,
+                        "columns": fields,
+                        "sampleData": samples
+                    })
+                return {"type": "mongodb", "database": mongo_db_name, "tables": collections_data}
+            finally:
+                client.close()
 
         # SQL Inspection (SQLite / MySQL)
         if db_type == "sqlite":
-            path = sqlite_path or settings.DEFAULT_SQLITE_PATH
-            engine = create_engine(f"sqlite:///{path}")
-        else:
+            engine = DatabaseManager._sqlite_engine(sqlite_path, read_only=True)
+        elif db_type == "mysql":
             uri = f"mysql+mysqlconnector://{mysql_user}:{mysql_password}@{mysql_host}/{mysql_db}"
             engine = create_engine(uri)
+        else:
+            raise ValueError(f"Unsupported database type: {db_type}")
 
         inspector = inspect(engine)
         tables_data = []
-        with engine.connect() as conn:
-            for table_name in inspector.get_table_names():
-                cols = inspector.get_columns(table_name)
-                formatted_cols = [
-                    {
-                        "name": c["name"],
-                        "type": str(c["type"]),
-                        "nullable": c.get("nullable", True),
-                        "primaryKey": bool(c.get("primary_key", False))
-                    }
-                    for c in cols
-                ]
-                # Row count
-                try:
-                    count_res = conn.execute(text(f"SELECT COUNT(*) FROM \"{table_name}\"")).scalar()
-                except Exception:
-                    count_res = 0
+        try:
+            with engine.connect() as conn:
+                for table_name in inspector.get_table_names():
+                    cols = inspector.get_columns(table_name)
+                    formatted_cols = [
+                        {
+                            "name": c["name"],
+                            "type": str(c["type"]),
+                            "nullable": c.get("nullable", True),
+                            "primaryKey": bool(c.get("primary_key", False))
+                        }
+                        for c in cols
+                    ]
+                    try:
+                        count_res = conn.execute(text(f'SELECT COUNT(*) FROM "{table_name}"')).scalar()
+                    except Exception:
+                        count_res = 0
 
-                # Sample 5 rows
-                try:
-                    sample_res = conn.execute(text(f"SELECT * FROM \"{table_name}\" LIMIT 5"))
-                    keys = sample_res.keys()
-                    sample_rows = [dict(zip(keys, row)) for row in sample_res.fetchall()]
-                except Exception:
-                    sample_rows = []
+                    try:
+                        sample_res = conn.execute(text(f'SELECT * FROM "{table_name}" LIMIT 5'))
+                        keys = sample_res.keys()
+                        sample_rows = [dict(zip(keys, row)) for row in sample_res.fetchall()]
+                    except Exception:
+                        sample_rows = []
 
-                # Foreign Keys
-                fks = inspector.get_foreign_keys(table_name)
-                formatted_fks = [
-                    {
-                        "constrained_columns": fk.get("constrained_columns"),
-                        "referred_table": fk.get("referred_table"),
-                        "referred_columns": fk.get("referred_columns")
-                    }
-                    for fk in fks
-                ]
+                    fks = inspector.get_foreign_keys(table_name)
+                    formatted_fks = [
+                        {
+                            "constrained_columns": fk.get("constrained_columns"),
+                            "referred_table": fk.get("referred_table"),
+                            "referred_columns": fk.get("referred_columns")
+                        }
+                        for fk in fks
+                    ]
 
-                tables_data.append({
-                    "name": table_name,
-                    "rowCount": count_res,
-                    "columns": formatted_cols,
-                    "foreignKeys": formatted_fks,
-                    "sampleData": sample_rows
-                })
+                    tables_data.append({
+                        "name": table_name,
+                        "rowCount": count_res,
+                        "columns": formatted_cols,
+                        "foreignKeys": formatted_fks,
+                        "sampleData": sample_rows
+                    })
+        finally:
+            engine.dispose()
 
         return {
             "type": db_type,
-            "database": "student.db" if db_type == "sqlite" else mysql_db,
+            "database": Path(sqlite_path or settings.DEFAULT_SQLITE_PATH).name if db_type == "sqlite" else mysql_db,
             "tables": tables_data
         }
 
@@ -137,25 +209,26 @@ class DatabaseManager:
         mysql_password: Optional[str] = None,
         mysql_db: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Safely executes a read-only or verified SQL query and returns column headers and rows."""
+        """Executes a query after the API security layer has validated it."""
         if db_type == "sqlite":
-            path = sqlite_path or settings.DEFAULT_SQLITE_PATH
-            engine = create_engine(f"sqlite:///{path}")
-        else:
+            engine = DatabaseManager._sqlite_engine(sqlite_path, read_only=False)
+        elif db_type == "mysql":
             uri = f"mysql+mysqlconnector://{mysql_user}:{mysql_password}@{mysql_host}/{mysql_db}"
             engine = create_engine(uri)
+        else:
+            raise ValueError(f"Unsupported SQL DB type: {db_type}")
 
-        with engine.connect() as conn:
-            result = conn.execute(text(query))
-            if result.returns_rows:
-                columns = list(result.keys())
-                rows = [list(row) for row in result.fetchall()]
-                return {
-                    "columns": columns,
-                    "rows": rows,
-                    "rowCount": len(rows)
-                }
-            else:
+        try:
+            with engine.connect() as conn:
+                result = conn.execute(text(query))
+                if result.returns_rows:
+                    columns = list(result.keys())
+                    rows = [list(row) for row in result.fetchall()]
+                    return {
+                        "columns": columns,
+                        "rows": rows,
+                        "rowCount": len(rows)
+                    }
                 conn.commit()
                 return {
                     "columns": [],
@@ -163,3 +236,5 @@ class DatabaseManager:
                     "rowCount": result.rowcount,
                     "message": "Query executed successfully."
                 }
+        finally:
+            engine.dispose()
