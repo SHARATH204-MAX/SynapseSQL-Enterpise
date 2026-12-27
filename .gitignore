@@ -49,6 +49,7 @@ out/
 *.db
 *.sqlite
 *.sqlite3
+!backend/data/hospital.db
 
 # --- IDE / Editor ---
 .vscode/
