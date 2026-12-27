@@ -82,6 +82,36 @@ class DatabaseManager:
         )
 
     @staticmethod
+    def _mysql_engine(
+        mysql_host: Optional[str] = None,
+        mysql_user: Optional[str] = None,
+        mysql_password: Optional[str] = None,
+        mysql_db: Optional[str] = None,
+        mysql_port: int = 3306,
+    ):
+        """Build a MySQL engine safely, including credentials with URL special characters."""
+        if not mysql_host or not mysql_user or not mysql_db:
+            raise ValueError("MySQL host, username, and database name are required")
+
+        try:
+            port = int(mysql_port or 3306)
+        except (TypeError, ValueError):
+            raise ValueError("MySQL port must be a valid integer")
+
+        if not 1 <= port <= 65535:
+            raise ValueError("MySQL port must be between 1 and 65535")
+
+        url = URL.create(
+            drivername="mysql+mysqlconnector",
+            username=mysql_user,
+            password=mysql_password or "",
+            host=mysql_host,
+            port=port,
+            database=mysql_db,
+        )
+        return create_engine(url, pool_pre_ping=True, pool_recycle=1800, connect_args={"connection_timeout": 10})
+
+    @staticmethod
     def get_sql_database(
         db_type: str = "sqlite",
         sqlite_path: Optional[str] = None,
@@ -94,8 +124,9 @@ class DatabaseManager:
         if db_type == "sqlite":
             return SQLDatabase(DatabaseManager._sqlite_engine(sqlite_path, read_only=True))
         elif db_type == "mysql":
-            uri = f"mysql+mysqlconnector://{mysql_user}:{mysql_password}@{mysql_host}:{mysql_port}/{mysql_db}"
-            engine = create_engine(uri)
+            engine = DatabaseManager._mysql_engine(
+                mysql_host, mysql_user, mysql_password, mysql_db, mysql_port
+            )
             return SQLDatabase(engine)
         else:
             raise ValueError(f"Unsupported SQL DB type: {db_type}")
@@ -108,6 +139,7 @@ class DatabaseManager:
         mysql_user: Optional[str] = None,
         mysql_password: Optional[str] = None,
         mysql_db: Optional[str] = None,
+        mysql_port: int = 3306,
         mongo_uri: Optional[str] = None,
         mongo_db_name: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -141,8 +173,9 @@ class DatabaseManager:
         if db_type == "sqlite":
             engine = DatabaseManager._sqlite_engine(sqlite_path, read_only=True)
         elif db_type == "mysql":
-            uri = f"mysql+mysqlconnector://{mysql_user}:{mysql_password}@{mysql_host}/{mysql_db}"
-            engine = create_engine(uri)
+            engine = DatabaseManager._mysql_engine(
+                mysql_host, mysql_user, mysql_password, mysql_db, mysql_port
+            )
         else:
             raise ValueError(f"Unsupported database type: {db_type}")
 
@@ -151,6 +184,7 @@ class DatabaseManager:
         try:
             with engine.connect() as conn:
                 for table_name in inspector.get_table_names():
+                    quoted_table = engine.dialect.identifier_preparer.quote(table_name)
                     cols = inspector.get_columns(table_name)
                     formatted_cols = [
                         {
@@ -162,12 +196,12 @@ class DatabaseManager:
                         for c in cols
                     ]
                     try:
-                        count_res = conn.execute(text(f'SELECT COUNT(*) FROM "{table_name}"')).scalar()
+                        count_res = conn.execute(text(f"SELECT COUNT(*) FROM {quoted_table}")).scalar()
                     except Exception:
                         count_res = 0
 
                     try:
-                        sample_res = conn.execute(text(f'SELECT * FROM "{table_name}" LIMIT 5'))
+                        sample_res = conn.execute(text(f"SELECT * FROM {quoted_table} LIMIT 5"))
                         keys = sample_res.keys()
                         sample_rows = [dict(zip(keys, row)) for row in sample_res.fetchall()]
                     except Exception:
@@ -207,14 +241,16 @@ class DatabaseManager:
         mysql_host: Optional[str] = None,
         mysql_user: Optional[str] = None,
         mysql_password: Optional[str] = None,
-        mysql_db: Optional[str] = None
+        mysql_db: Optional[str] = None,
+        mysql_port: int = 3306
     ) -> Dict[str, Any]:
         """Executes a query after the API security layer has validated it."""
         if db_type == "sqlite":
             engine = DatabaseManager._sqlite_engine(sqlite_path, read_only=False)
         elif db_type == "mysql":
-            uri = f"mysql+mysqlconnector://{mysql_user}:{mysql_password}@{mysql_host}/{mysql_db}"
-            engine = create_engine(uri)
+            engine = DatabaseManager._mysql_engine(
+                mysql_host, mysql_user, mysql_password, mysql_db, mysql_port
+            )
         else:
             raise ValueError(f"Unsupported SQL DB type: {db_type}")
 
