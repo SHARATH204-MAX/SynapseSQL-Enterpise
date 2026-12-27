@@ -14,6 +14,7 @@ class SchemaRequest(BaseModel):
     mysql_user: Optional[str] = None
     mysql_password: Optional[str] = None
     mysql_db: Optional[str] = None
+    mysql_port: int = 3306
     mongo_uri: Optional[str] = None
     mongo_db_name: Optional[str] = None
 
@@ -33,6 +34,7 @@ def get_schema(request: Request, req: SchemaRequest):
             mysql_user=req.mysql_user,
             mysql_password=req.mysql_password,
             mysql_db=req.mysql_db,
+            mysql_port=req.mysql_port,
             mongo_uri=req.mongo_uri,
             mongo_db_name=req.mongo_db_name
         )
@@ -51,6 +53,7 @@ def test_connection(request: Request, req: SchemaRequest):
             mysql_user=req.mysql_user,
             mysql_password=req.mysql_password,
             mysql_db=req.mysql_db,
+            mysql_port=req.mysql_port,
             mongo_uri=req.mongo_uri,
             mongo_db_name=req.mongo_db_name
         )
@@ -73,7 +76,8 @@ def execute_query(request: Request, req: QueryExecuteRequest):
             mysql_host=req.db_config.get("mysql_host"),
             mysql_user=req.db_config.get("mysql_user"),
             mysql_password=req.db_config.get("mysql_password"),
-            mysql_db=req.db_config.get("mysql_db")
+            mysql_db=req.db_config.get("mysql_db"),
+            mysql_port=req.db_config.get("mysql_port", 3306)
         )
         return res
     except Exception as e:
