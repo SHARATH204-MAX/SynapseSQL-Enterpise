@@ -77,7 +77,10 @@ def execute_query(request: Request, req: QueryExecuteRequest):
             mysql_user=req.db_config.get("mysql_user"),
             mysql_password=req.db_config.get("mysql_password"),
             mysql_db=req.db_config.get("mysql_db"),
-            mysql_port=req.db_config.get("mysql_port", 3306)
+            mysql_port=req.db_config.get("mysql_port", 3306),
+            mongo_uri=req.db_config.get("mongo_uri"),
+            mongo_db_name=req.db_config.get("mongo_db_name"),
+            read_only=req.read_only
         )
         return res
     except Exception as e:

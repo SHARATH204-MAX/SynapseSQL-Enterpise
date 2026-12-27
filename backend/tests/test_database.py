@@ -82,3 +82,39 @@ def test_execute_destructive_query_blocked(client):
     )
     assert response.status_code == 403
     assert "Query blocked by Security Guardrails" in response.json()["detail"]
+
+def test_mongo_query_validation_blocks_unsafe_stages(client):
+    """Test that MongoDB write stages and JS operators are rejected."""
+    for bad_query in [
+        '{"collection": "products", "operation": "aggregate", "pipeline": [{"$out": "hacked"}]}',
+        '{"collection": "products", "operation": "aggregate", "pipeline": [{"$merge": "hacked"}]}',
+        '{"collection": "products", "operation": "find", "filter": {"$where": "this.a == 1"}}',
+        '{"collection": "products", "operation": "delete", "filter": {}}',
+    ]:
+        response = client.post(
+            "/api/v1/database/execute",
+            json={
+                "query": bad_query,
+                "db_config": {
+                    "type": "mongodb",
+                    "mongo_uri": "mongodb://localhost:27017/",
+                    "mongo_db_name": "test_store",
+                },
+                "read_only": True,
+            },
+        )
+        assert response.status_code in (400, 403)
+        assert "blocked" in response.json()["detail"].lower() or "unsupported" in response.json()["detail"].lower()
+
+def test_mongo_query_requires_uri_and_db(client):
+    """Test that MongoDB execution returns a clear error when URI or DB name is missing."""
+    response = client.post(
+        "/api/v1/database/execute",
+        json={
+            "query": '{"collection": "products", "operation": "find"}',
+            "db_config": {"type": "mongodb"},
+            "read_only": True,
+        },
+    )
+    assert response.status_code == 400
+    assert "MongoDB URI and DB Name required" in response.json()["detail"]

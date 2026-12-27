@@ -76,6 +76,11 @@ class AgentService:
         mysql_password = db_config.get("mysql_password")
         mysql_db = db_config.get("mysql_db")
 
+        mongo_uri = db_config.get("mongo_uri")
+        mongo_db_name = db_config.get("mongo_db_name")
+
+        is_mongo = db_type == "mongodb"
+
         # Step 1: Real-time schema inspection
         yield json.dumps({"type": "status", "message": "Inspecting database schema & relationships..."})
         try:
@@ -85,7 +90,9 @@ class AgentService:
                 mysql_host=mysql_host,
                 mysql_user=mysql_user,
                 mysql_password=mysql_password,
-                mysql_db=mysql_db
+                mysql_db=mysql_db,
+                mongo_uri=mongo_uri,
+                mongo_db_name=mongo_db_name
             )
         except Exception as e:
             yield json.dumps({"type": "error", "message": f"Database schema inspection failed: {str(e)}"})
@@ -93,16 +100,18 @@ class AgentService:
 
         # Format schema metadata context for LLM
         schema_text_parts = []
+        entity_label = "Collection" if is_mongo else "Table"
+        field_label = "Fields" if is_mongo else "Columns"
         for t in schema_data.get("tables", []):
             col_strs = [f"{c['name']} ({c['type']}{', PK' if c.get('primaryKey') else ''})" for c in t.get("columns", [])]
             fk_strs = [f"{fk.get('constrained_columns')} -> {fk.get('referred_table')}.{fk.get('referred_columns')}" for fk in t.get("foreignKeys", [])]
-            sample_preview = str(t.get("sampleData", []))[:300]
-            
-            t_info = f"Table: {t['name']}\nColumns: {', '.join(col_strs)}"
+            sample_preview = str(t.get("sampleData", []))[:400]
+
+            t_info = f"{entity_label}: {t['name']} (rows: {t.get('rowCount', 0)})\n{field_label}: {', '.join(col_strs)}"
             if fk_strs:
                 t_info += f"\nForeign Keys: {', '.join(fk_strs)}"
             if sample_preview and sample_preview != "[]":
-                t_info += f"\nSample Rows: {sample_preview}"
+                t_info += f"\nSample Docs: {sample_preview}" if is_mongo else f"\nSample Rows: {sample_preview}"
             schema_text_parts.append(t_info)
 
         schema_context = "\n\n".join(schema_text_parts)
@@ -127,7 +136,23 @@ class AgentService:
                     timeout=20
                 )
 
-                sql_system_prompt = f"""You are a master database architect and SQL developer for {db_type.upper()}.
+                if is_mongo:
+                    sql_system_prompt = f"""You are a master MongoDB architect and query developer.
+Given the following MongoDB collections and inferred fields:
+{schema_context}
+
+RULES:
+1. Output ONLY a single valid JSON object (no markdown, no backticks, no explanations).
+2. Supported formats:
+   - Find: {{"collection": "<name>", "operation": "find", "filter": {{...}}, "projection": {{"_id": 0, ...}}, "sort": {{"field": -1}}, "limit": 100}}
+   - Aggregate: {{"collection": "<name>", "operation": "aggregate", "pipeline": [ ... ]}}
+   - Count: {{"collection": "<name>", "operation": "count", "filter": {{...}}}}
+3. Use exact collection and field names from the schema.
+4. For aggregations, groupings, averages, sums, or top-N counts, prefer "aggregate" with $group/$sort/$limit.
+5. Never use write stages ($out, $merge) or JS operators ($where, $function).
+6. For "find", exclude "_id" unless the user specifically asks for it."""
+                else:
+                    sql_system_prompt = f"""You are a master database architect and SQL developer for {db_type.upper()}.
 Given the following database schema:
 {schema_context}
 
@@ -141,7 +166,11 @@ RULES:
                     "type": "thought",
                     "tool": "schema_analysis",
                     "input": user_query,
-                    "thought": f"Analyzing schema ({len(schema_data.get('tables', []))} tables) and formulating SQL query."
+                    "thought": (
+                        f"Analyzing schema ({len(schema_data.get('tables', []))} "
+                        f"{'collections' if is_mongo else 'tables'}) and formulating "
+                        f"{'MongoDB JSON' if is_mongo else 'SQL'} query."
+                    )
                 })
 
                 sql_response = await llm_sql.ainvoke([
@@ -149,23 +178,23 @@ RULES:
                     HumanMessage(content=context_query)
                 ])
 
-                # Extract and clean SQL string
+                # Extract and clean query string
                 raw_sql = str(sql_response.content).strip()
-                raw_sql = re.sub(r"^```(?:sql)?\s*", "", raw_sql, flags=re.IGNORECASE)
+                raw_sql = re.sub(r"^```(?:sql|json)?\s*", "", raw_sql, flags=re.IGNORECASE)
                 raw_sql = re.sub(r"\s*```$", "", raw_sql)
                 raw_sql = raw_sql.strip()
 
-                # Emit captured SQL
+                # Emit captured query
                 yield json.dumps({"type": "sql", "query": raw_sql})
                 yield json.dumps({
                     "type": "thought",
-                    "tool": "sql_execution",
+                    "tool": "mongo_execution" if is_mongo else "sql_execution",
                     "input": raw_sql,
-                    "thought": f"Executing formulated SQL on {db_type} database..."
+                    "thought": f"Executing formulated {'MongoDB' if is_mongo else 'SQL'} query on {db_type} database..."
                 })
 
-                # Step 2: Execute SQL against Database
-                yield json.dumps({"type": "status", "message": "Executing SQL query on database engine..."})
+                # Step 2: Execute query against Database
+                yield json.dumps({"type": "status", "message": f"Executing {'MongoDB' if is_mongo else 'SQL'} query on database engine..."})
                 
                 try:
                     query_result = DatabaseManager.execute_raw_query(
@@ -175,31 +204,34 @@ RULES:
                         mysql_host=mysql_host,
                         mysql_user=mysql_user,
                         mysql_password=mysql_password,
-                        mysql_db=mysql_db
+                        mysql_db=mysql_db,
+                        mongo_uri=mongo_uri,
+                        mongo_db_name=mongo_db_name,
+                        read_only=read_only
                     )
                 except Exception as db_err:
-                    # Self-heal attempt: ask model to fix SQL error once
+                    # Self-heal attempt: ask model to fix query error once
                     yield json.dumps({
                         "type": "thought",
-                        "tool": "sql_self_heal",
+                        "tool": "query_self_heal",
                         "input": str(db_err),
                         "thought": f"Database execution error encountered: {str(db_err)}. Self-healing query..."
                     })
                     
-                    fix_prompt = f"""The SQL query:
+                    fix_prompt = f"""The {'MongoDB JSON' if is_mongo else 'SQL'} query:
 {raw_sql}
 
 Produced this database error:
 {str(db_err)}
 
-Correct the SQL query to fix the error. Return ONLY the single corrected raw SQL query with no formatting."""
+Correct the query to fix the error. Return ONLY the single corrected raw {'JSON object' if is_mongo else 'SQL query'} with no formatting."""
                     
                     fixed_res = await llm_sql.ainvoke([
                         SystemMessage(content=sql_system_prompt),
                         HumanMessage(content=fix_prompt)
                     ])
                     raw_sql = str(fixed_res.content).strip()
-                    raw_sql = re.sub(r"^```(?:sql)?\s*", "", raw_sql, flags=re.IGNORECASE)
+                    raw_sql = re.sub(r"^```(?:sql|json)?\s*", "", raw_sql, flags=re.IGNORECASE)
                     raw_sql = re.sub(r"\s*```$", "", raw_sql)
                     raw_sql = raw_sql.strip()
                     
@@ -211,7 +243,10 @@ Correct the SQL query to fix the error. Return ONLY the single corrected raw SQL
                         mysql_host=mysql_host,
                         mysql_user=mysql_user,
                         mysql_password=mysql_password,
-                        mysql_db=mysql_db
+                        mysql_db=mysql_db,
+                        mongo_uri=mongo_uri,
+                        mongo_db_name=mongo_db_name,
+                        read_only=read_only
                     )
 
                 yield json.dumps({"type": "tool_output", "output": f"Rows returned: {query_result.get('rowCount', 0)}"})
@@ -254,10 +289,12 @@ CRITICAL RULES:
 1. NEVER skip any of the 4 sections.
 2. Format cleanly with valid Markdown."""
 
+                query_fence = "json" if is_mongo else "sql"
+                query_label = "Executed MongoDB Query" if is_mongo else "Executed SQL Query"
                 user_report_prompt = f"""User Question: {user_query}
 
-Executed SQL Query:
-```sql
+{query_label}:
+```{query_fence}
 {raw_sql}
 ```
 
